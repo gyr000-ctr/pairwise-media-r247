@@ -310,6 +310,71 @@ pub fn baseline(data: &[u8]) -> Result<Report, Code> {
 // ---- 待实现 ----
 
 /// 逐项返回基准位图与旋转后查询位图的统计量与加权得分；错误码见 Code。
+///
+/// 字级实现：旋转量 ≤ 63，故跨字偏移恒为 0，旋转后第 k 字只由查询第 k 字与
+/// 第 (k+w-1) mod w 字拼出；全程无堆分配、无可变全局状态，可并发重入。
 pub fn scan_batch(data: &[u8]) -> Result<Report, Code> {
-    todo!()
+    let (m, w, rot, bias, step, residues) = header(data)?;
+    let body = &data[32..];
+    let s = rot; // 0..=63
+
+    let mut base_bits = 0u64;
+    for k in 0..w {
+        base_bits += word_at(body, k).count_ones() as u64;
+    }
+
+    let mut total_bits = 0u64;
+    let mut total_hits = 0u64;
+    let mut covered = 0u64;
+    let mut digest = 0u32;
+    let mut pos_sum = 0u64; // 命中位置编号总和（精确整数，≤ 2^42 量级）
+
+    for i in 0..m {
+        let qoff = (i + 1) * w;
+        let mut miss = false;
+        // 旋转后第 k 字的低 s 位来自查询第 (k+w-1) mod w 字的高 s 位。
+        let mut prev = word_at(body, qoff + w - 1);
+        for k in 0..w {
+            let cur = word_at(body, qoff + k);
+            let spun = if s == 0 {
+                cur
+            } else {
+                (cur << s) | (prev >> (64 - s))
+            };
+            prev = cur;
+            let bw = word_at(body, k);
+            let hit = spun & bw;
+            total_bits += spun.count_ones() as u64;
+            let h = hit.count_ones() as u64;
+            total_hits += h;
+            if spun & !bw != 0 {
+                miss = true;
+            }
+            digest ^= mix(spun);
+            // 命中位编号和：按位编号平面拆成 6 次 popcount，分支无关。
+            let mut idx_sum = 0u64;
+            for p in 0..6u32 {
+                idx_sum += (1u64 << p) * (hit & PLANES[p as usize]).count_ones() as u64;
+            }
+            pos_sum += 64 * k as u64 * h + idx_sum;
+        }
+        if !miss {
+            covered += 1;
+        }
+    }
+
+    // 命中位置编号总和为精确整数；该式与整数精确参照的相对误差 ≤ 数次舍入。
+    let score = bias * (total_hits as f64) + step * (pos_sum as f64);
+    Ok(Report {
+        queries: m as u64,
+        words: w as u64,
+        rot: rot as u64,
+        base_bits,
+        total_bits,
+        total_hits,
+        covered,
+        digest,
+        residues: residues as u64,
+        score,
+    })
 }
